@@ -1,0 +1,24 @@
+{
+  "name": "@caochitam/ai-support",
+  "version": "1.3.0",
+  "description": "Remote support bridge client with shared PTY terminal",
+  "main": "index.js",
+  "bin": {
+    "ai-support": "./index.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "dependencies": {
+    "ws": "^8.0.0"
+  },
+  "keywords": [
+    "ai",
+    "support",
+    "remote-shell",
+    "bridge",
+    "shared-terminal",
+    "pty"
+  ],
+  "license": "MIT"
+}
