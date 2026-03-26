@@ -321,9 +321,9 @@ function connect() {
     }
   });
 
-  ws.on("message", (data) => {
-    // Binary frames (file transfer)
-    if (Buffer.isBuffer(data) && data.length > 37) {
+  ws.on("message", (data, isBinary) => {
+    // Binary frames (file transfer) — only treat as binary if explicitly flagged
+    if (isBinary && Buffer.isBuffer(data) && data.length > 37) {
       handleBinaryFrame(ws, data);
       return;
     }
