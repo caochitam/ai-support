@@ -2,9 +2,20 @@
 "use strict";
 
 const { WebSocket } = require("ws");
-const { spawn } = require("child_process");
+const { spawn, execSync } = require("child_process");
 const os = require("os");
 const fs = require("fs");
+
+// ─── tmux helpers ────────────────────────────────────────────────────────────
+let tmuxAvailable = null; // lazy check
+function hasTmux() {
+  if (tmuxAvailable === null) {
+    try { execSync("which tmux", { stdio: "pipe" }); tmuxAvailable = true; }
+    catch { tmuxAvailable = false; }
+  }
+  return tmuxAvailable;
+}
+function escShell(s) { return "'" + s.replace(/'/g, "'\\''") + "'"; }
 
 const TOKEN = process.argv[2];
 const SERVER = process.env.BRIDGE_SERVER || "wss://bridge.openplex.net/ws";
@@ -38,7 +49,12 @@ function gracefulShutdown() {
   stopping = true;
   detachPty();
   for (const [id, pty] of activePtys) {
-    try { pty.process.kill("SIGTERM"); } catch {}
+    if (pty.useTmux) {
+      if (pty.pollTimer) clearInterval(pty.pollTimer);
+      try { execSync("tmux kill-session -t " + pty.tmuxSession, { stdio: "pipe" }); } catch {}
+    } else {
+      try { pty.process.kill("SIGTERM"); } catch {}
+    }
     if (pty.killTimer) clearTimeout(pty.killTimer);
   }
   activePtys.clear();
@@ -148,102 +164,163 @@ function onStdinData(chunk) {
 function handlePtyStart(ws, ptyId, command, cols, rows) {
   console.log("\n[bridge] Starting interactive: " + command);
 
-  const isWin = os.platform() === "win32";
-  const shell = isWin ? "cmd.exe" : "sh";
-  const shellArgs = isWin ? ["/c", command] : ["-c", command];
+  const useTmux = hasTmux() && os.platform() !== "win32";
 
-  const child = spawn(shell, shellArgs, {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      COLUMNS: String(cols || 120),
-      LINES: String(rows || 30),
-      TERM: process.env.TERM || "xterm-256color",
-    },
-  });
-
-  const killTimer = setTimeout(() => {
-    console.log("\n[pty] Timeout (" + (PTY_TIMEOUT_MS / 1000) + "s) - killing process");
-    try { child.kill("SIGTERM"); } catch {}
-    setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 2000);
-  }, PTY_TIMEOUT_MS);
-
-  const pty = { process: child, ptyId, command, attached: false, killTimer, pendingOutput: [], pendingExitCode: null };
-  activePtys.set(ptyId, pty);
-
-  safeSend(ws, { type: "pty-started", ptyId });
-
-  // Pipe stdout → user terminal (if attached) + server (buffer if disconnected)
-  child.stdout.on("data", (chunk) => {
-    const text = chunk.toString();
-    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
-      safeSend(currentWs, { type: "pty-output", ptyId, data: text });
-    } else {
-      pty.pendingOutput.push(text);
+  if (useTmux) {
+    // ── tmux mode: real PTY, user can attach directly ──
+    const sessionName = "ai_" + ptyId.slice(0, 8);
+    try {
+      execSync("tmux new-session -d -s " + sessionName + " -x " + (cols || 120) + " -y " + (rows || 30) + " " + escShell(command), { stdio: "pipe" });
+    } catch (err) {
+      safeSend(ws, { type: "pty-error", ptyId, error: "tmux start failed: " + err.message });
+      safeSend(ws, { type: "pty-exit", ptyId, exitCode: -1 });
+      return;
     }
-    if (attachedPtyId === ptyId) {
-      process.stdout.write(text);
-    }
-  });
 
-  child.stderr.on("data", (chunk) => {
-    const text = chunk.toString();
-    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
-      safeSend(currentWs, { type: "pty-output", ptyId, data: text });
-    } else {
-      pty.pendingOutput.push(text);
-    }
-    if (attachedPtyId === ptyId) {
-      process.stderr.write(text);
-    }
-  });
+    let lastOutput = "";
+    const pty = { ptyId, command, useTmux: true, tmuxSession: sessionName, attached: false, pollTimer: null, killTimer: null, pendingOutput: [], pendingExitCode: null };
+    activePtys.set(ptyId, pty);
 
-  child.on("close", (exitCode) => {
-    clearTimeout(killTimer);
-    const code = exitCode != null ? exitCode : -1;
-    const wasAttached = attachedPtyId === ptyId;
-    if (wasAttached) detachPty();
-    console.log("[pty] Process exited (code " + code + ")");
-    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
-      activePtys.delete(ptyId);
-      safeSend(currentWs, { type: "pty-exit", ptyId, exitCode: code });
-    } else {
-      // Buffer exit event — will be flushed on reconnect
-      pty.pendingExitCode = code;
-    }
-  });
+    safeSend(ws, { type: "pty-started", ptyId, tmuxSession: sessionName });
 
-  child.on("error", (err) => {
-    clearTimeout(killTimer);
-    if (attachedPtyId === ptyId) detachPty();
-    console.log("[pty] Process error: " + err.message);
-    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
-      activePtys.delete(ptyId);
-      safeSend(currentWs, { type: "pty-error", ptyId, error: err.message });
-      safeSend(currentWs, { type: "pty-exit", ptyId, exitCode: -1 });
-    } else {
-      pty.pendingOutput.push("\n[PTY Error: " + err.message + "]");
-      pty.pendingExitCode = -1;
-    }
-  });
+    // Polling loop: capture tmux pane content every 1s
+    pty.pollTimer = setInterval(() => {
+      try {
+        // Check if session still alive
+        try { execSync("tmux has-session -t " + sessionName + " 2>/dev/null", { stdio: "pipe" }); }
+        catch {
+          // Session ended
+          clearInterval(pty.pollTimer);
+          console.log("[pty] tmux session ended");
+          activePtys.delete(ptyId);
+          safeSend(currentWs, { type: "pty-exit", ptyId, exitCode: 0 });
+          return;
+        }
+        // Capture pane content
+        const output = execSync("tmux capture-pane -t " + sessionName + " -p 2>/dev/null", { encoding: "utf-8", maxBuffer: 1024 * 1024 });
+        if (output !== lastOutput) {
+          const data = output; // Send full snapshot — server can diff if needed
+          lastOutput = output;
+          if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+            safeSend(currentWs, { type: "pty-output", ptyId, data });
+          } else {
+            pty.pendingOutput.push(data);
+          }
+        }
+      } catch {}
+    }, 1000);
 
-  // Auto-attach so user sees output and can type immediately
-  attachPty(ptyId);
+    // Timeout
+    pty.killTimer = setTimeout(() => {
+      console.log("\n[pty] Timeout (" + (PTY_TIMEOUT_MS / 1000) + "s) - killing tmux session");
+      try { execSync("tmux kill-session -t " + sessionName, { stdio: "pipe" }); } catch {}
+    }, PTY_TIMEOUT_MS);
+
+    // User instructions
+    console.log("");
+    console.log("[pty] ══════════════════════════════════════════════════");
+    console.log("[pty] Interactive command started in tmux: " + sessionName);
+    console.log("[pty] To interact DIRECTLY, run in another terminal:");
+    console.log("[pty]   tmux attach -t " + sessionName);
+    console.log("[pty] Bot is monitoring output and can intervene.");
+    console.log("[pty] ══════════════════════════════════════════════════");
+    console.log("");
+
+  } else {
+    // ── Legacy mode: spawn with pipes (no real PTY) ──
+    const isWin = os.platform() === "win32";
+    const shell = isWin ? "cmd.exe" : "sh";
+    const shellArgs = isWin ? ["/c", command] : ["-c", command];
+
+    const child = spawn(shell, shellArgs, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, COLUMNS: String(cols || 120), LINES: String(rows || 30), TERM: process.env.TERM || "xterm-256color" },
+    });
+
+    const killTimer = setTimeout(() => {
+      console.log("\n[pty] Timeout (" + (PTY_TIMEOUT_MS / 1000) + "s) - killing process");
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 2000);
+    }, PTY_TIMEOUT_MS);
+
+    const pty = { process: child, ptyId, command, useTmux: false, attached: false, killTimer, pendingOutput: [], pendingExitCode: null };
+    activePtys.set(ptyId, pty);
+
+    safeSend(ws, { type: "pty-started", ptyId });
+
+    child.stdout.on("data", (chunk) => {
+      const text = chunk.toString();
+      if (currentWs && currentWs.readyState === WebSocket.OPEN) { safeSend(currentWs, { type: "pty-output", ptyId, data: text }); }
+      else { pty.pendingOutput.push(text); }
+      if (attachedPtyId === ptyId) process.stdout.write(text);
+    });
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString();
+      if (currentWs && currentWs.readyState === WebSocket.OPEN) { safeSend(currentWs, { type: "pty-output", ptyId, data: text }); }
+      else { pty.pendingOutput.push(text); }
+      if (attachedPtyId === ptyId) process.stderr.write(text);
+    });
+    child.on("close", (exitCode) => {
+      clearTimeout(killTimer);
+      const code = exitCode != null ? exitCode : -1;
+      if (attachedPtyId === ptyId) detachPty();
+      console.log("[pty] Process exited (code " + code + ")");
+      if (currentWs && currentWs.readyState === WebSocket.OPEN) { activePtys.delete(ptyId); safeSend(currentWs, { type: "pty-exit", ptyId, exitCode: code }); }
+      else { pty.pendingExitCode = code; }
+    });
+    child.on("error", (err) => {
+      clearTimeout(killTimer);
+      if (attachedPtyId === ptyId) detachPty();
+      console.log("[pty] Process error: " + err.message);
+      if (currentWs && currentWs.readyState === WebSocket.OPEN) { activePtys.delete(ptyId); safeSend(currentWs, { type: "pty-error", ptyId, error: err.message }); safeSend(currentWs, { type: "pty-exit", ptyId, exitCode: -1 }); }
+      else { pty.pendingOutput.push("\n[PTY Error: " + err.message + "]"); pty.pendingExitCode = -1; }
+    });
+    attachPty(ptyId);
+  }
 }
 
 function handlePtyInput(ptyId, data) {
   const pty = activePtys.get(ptyId);
-  if (!pty || pty.process.killed) return;
+  if (!pty) return;
 
-  // Show bot's input to user (dim text) if user is attached
-  if (attachedPtyId === ptyId) {
-    const display = data.replace(/[\r\n]+$/, "");
-    if (display && display !== "\r" && display !== "\n") {
-      process.stdout.write("\x1b[2m[bot\u2192] " + display + "\x1b[0m\n");
+  if (pty.useTmux) {
+    // ── tmux mode: use tmux send-keys ──
+    const session = pty.tmuxSession;
+    // Map escape sequences to tmux key names
+    const keyMap = [
+      ["\r", "Enter"], ["\n", "Enter"],
+      ["\x03", "C-c"], ["\x09", "Tab"],
+      ["\x1b[A", "Up"], ["\x1b[B", "Down"],
+      ["\x1b[C", "Right"], ["\x1b[D", "Left"],
+      ["\x1b", "Escape"],
+    ];
+    let remaining = data;
+    for (const [seq, key] of keyMap) {
+      while (remaining.includes(seq)) {
+        const idx = remaining.indexOf(seq);
+        // Send literal text before the key
+        const before = remaining.slice(0, idx);
+        if (before) { try { execSync("tmux send-keys -t " + session + " -l " + escShell(before), { stdio: "pipe" }); } catch {} }
+        // Send the special key
+        try { execSync("tmux send-keys -t " + session + " " + key, { stdio: "pipe" }); } catch {}
+        remaining = remaining.slice(idx + seq.length);
+      }
     }
+    // Send any remaining literal text
+    if (remaining) {
+      try { execSync("tmux send-keys -t " + session + " -l " + escShell(remaining), { stdio: "pipe" }); } catch {}
+    }
+  } else {
+    // ── Legacy mode ──
+    if (!pty.process || pty.process.killed) return;
+    if (attachedPtyId === ptyId) {
+      const display = data.replace(/[\r\n]+$/, "");
+      if (display && display !== "\r" && display !== "\n") {
+        process.stdout.write("\x1b[2m[bot\u2192] " + display + "\x1b[0m\n");
+      }
+    }
+    try { pty.process.stdin.write(data); } catch {}
   }
-
-  try { pty.process.stdin.write(data); } catch {}
 }
 
 function handlePtyKill(ptyId) {
@@ -253,18 +330,24 @@ function handlePtyKill(ptyId) {
   if (attachedPtyId === ptyId) detachPty();
   if (pty.killTimer) clearTimeout(pty.killTimer);
 
-  try { pty.process.kill("SIGTERM"); } catch {}
-  setTimeout(() => { try { pty.process.kill("SIGKILL"); } catch {} }, 2000);
+  if (pty.useTmux) {
+    if (pty.pollTimer) clearInterval(pty.pollTimer);
+    try { execSync("tmux kill-session -t " + pty.tmuxSession, { stdio: "pipe" }); } catch {}
+  } else {
+    try { pty.process.kill("SIGTERM"); } catch {}
+    setTimeout(() => { try { pty.process.kill("SIGKILL"); } catch {} }, 2000);
+  }
   activePtys.delete(ptyId);
 
   console.log("[pty] Killed by bot");
 }
 
 function handlePtyResize(ptyId, cols, rows) {
-  // No real PTY resize without node-pty, but acknowledge
   const pty = activePtys.get(ptyId);
   if (!pty) return;
-  // Could potentially pipe resize to child if it supports it
+  if (pty.useTmux && pty.tmuxSession) {
+    try { execSync("tmux resize-window -t " + pty.tmuxSession + " -x " + (cols || 120) + " -y " + (rows || 30), { stdio: "pipe" }); } catch {}
+  }
 }
 
 // ─── Connection ─────────────────────────────────────────────────────────────
@@ -296,7 +379,7 @@ function connect() {
       platform: os.platform(),
       hostname: os.hostname(),
       username: os.userInfo().username,
-      capabilities: ["exec", "pty", "file-transfer"],
+      capabilities: ["exec", "pty", "file-transfer"].concat(hasTmux() ? ["tmux"] : []),
       isReconnect,
       activePtyIds: Array.from(activePtys.keys()),
     }));
